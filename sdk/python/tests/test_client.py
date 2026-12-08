@@ -473,3 +473,65 @@ def test_server_warnings_become_python_runtime_warnings():
         with pytest.warns(RuntimeWarning, match="paginacao com offset sem ORDER BY"):
             result = client.query("SELECT 1", limit=10)
     assert result.rows == [{"a": 1}]
+
+
+def _retry_client(handler, max_retries=5):
+    client = CatworldClient("https://catworld.example", "cw_test", max_retries=max_retries)
+    client._client = httpx.Client(base_url="https://catworld.example", transport=httpx.MockTransport(handler))
+    return client
+
+
+def test_request_retries_429_honoring_retry_after(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr("catworld.client._time.sleep", lambda s: sleeps.append(s))
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            return httpx.Response(429, headers={"Retry-After": "2"}, json={"error": {"code": "TOO_MANY_CONCURRENT_QUERIES", "message": "ocupado"}})
+        return httpx.Response(200, json={"data": {"rows": [{"a": 1}], "columns": ["a"], "rowCount": 1}})
+
+    result = _retry_client(handler).query("SELECT 1 AS a", limit=1)
+    assert result.rows == [{"a": 1}]
+    assert calls["n"] == 3
+    assert len(sleeps) == 2 and all(2 <= s <= 3 for s in sleeps)
+
+
+def test_request_gives_up_with_rate_limit_error(monkeypatch):
+    from catworld import RateLimitError
+
+    monkeypatch.setattr("catworld.client._time.sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        return httpx.Response(429, json={"error": {"code": "RATE_LIMIT_EXCEEDED", "message": "limite"}})
+
+    with pytest.raises(RateLimitError):
+        _retry_client(handler, max_retries=2).query("SELECT 1", limit=1)
+    assert calls["n"] == 3
+
+
+def test_backoff_without_retry_after_is_bounded_and_jittered():
+    client = CatworldClient("https://catworld.example", "cw_test")
+    response = httpx.Response(503)
+    for attempt in range(10):
+        delay = client._retry_delay(response, attempt)
+        assert 0 <= delay <= 60
+
+
+def test_stream_retries_429_before_reading(monkeypatch):
+    monkeypatch.setattr("catworld.client._time.sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(429, headers={"Retry-After": "1"}, json={"error": {"code": "TOO_MANY_CONCURRENT_QUERIES", "message": "ocupado"}})
+        body = '{"__columns__":["a"]}\n{"a":1}\n{"__done__":true,"rowCount":1,"executionTimeMs":3}\n'
+        return httpx.Response(200, content=body.encode(), headers={"content-type": "application/x-ndjson"})
+
+    result = _retry_client(handler).query("SELECT 1 AS a")
+    assert calls["n"] == 2
+    assert result.rows == [{"a": 1}]

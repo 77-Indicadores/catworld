@@ -28,8 +28,11 @@ client = CatworldClient(
     base_url="https://seu-catworld.exemplo.com",
     token="cw_live_...",
     timeout=30,  # timeout padrão das requisições HTTP (segundos)
+    max_retries=5,  # novas tentativas quando o servidor está ocupado (429/503); 0 desliga
 )
 ```
+
+**Servidor ocupado (desde 0.7.0):** se o Catworld responde 429/503 (fila de consultas cheia ou limite por minuto), o SDK espera o tempo do cabeçalho `Retry-After` (sem ele, backoff exponencial com jitter, até 60s por espera) e tenta de novo, até `max_retries` vezes. É seguro inclusive em POST: nesses status a requisição não foi executada. Esgotadas as tentativas, levanta `catworld.RateLimitError`.
 
 Use como context manager (`with`) para fechar a conexão automaticamente, ou chame `client.close()` manualmente.
 
@@ -335,6 +338,7 @@ print(job["id"])
 | `catworld.PermissionDeniedError` | Token sem permissão para a operação (HTTP 403) |
 | `catworld.ValidationError` | Dados inválidos, SQL inseguro ou upload malformado (HTTP 400/422) |
 | `catworld.QueryTimeoutError` | Query ou importação excedeu o tempo limite |
+| `catworld.RateLimitError` | Servidor ocupado ou limite atingido (HTTP 429/503) mesmo depois das novas tentativas |
 
 ```python
 from catworld import CatworldClient

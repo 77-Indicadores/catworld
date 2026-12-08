@@ -13,7 +13,8 @@ Testado em `src/app/api/availability.test.ts` (roda no CI).
 - Entrada invalida: 400 (`VALIDATION_ERROR`, `INVALID_JSON`, `INVALID_CRON`); conflito: 409 `CONFLICT`; timeout de consulta: 408 `QUERY_TIMEOUT`.
 
 **Sobrecarga**
-- 429 `TOO_MANY_CONCURRENT_QUERIES` (8 consultas simultaneas) e 429 `RATE_LIMIT_EXCEEDED` (por principal; consultas 60/min, uploads 60/min, demais 2400/min; OData isento) com `Retry-After`. O limite e por instancia (nao compartilhado entre replicas).
+- Consultas (`/api/v1/queries`, stream e export) disputam 8 slots simultaneos (`CATWORLD_MAX_CONCURRENT_QUERIES`). Sem slot livre a requisicao ESPERA numa fila por prioridade (sessao de usuario > token/integracao > export; mesma prioridade por ordem de chegada) por ate 30s (`CATWORLD_QUERY_QUEUE_WAIT_MS`), com no maximo 200 na fila (`CATWORLD_QUERY_QUEUE_MAX`). So entao: 429 `TOO_MANY_CONCURRENT_QUERIES` com `Retry-After`. Cliente que desconecta sai da fila.
+- 429 `RATE_LIMIT_EXCEEDED` com `Retry-After` e so trava anti-loop por principal: consultas 1200/min (`CATWORLD_RATE_LIMIT_QUERY`), uploads 300/min (`CATWORLD_RATE_LIMIT_UPLOAD`), demais 2400/min (`CATWORLD_RATE_LIMIT_DEFAULT`); OData isento. Fila e limites sao por instancia (nao compartilhados entre replicas).
 
 **Degradacao**
 - Painel do worker: banco indisponivel ou valor invalido => env/default (nunca NaN/0). Retencao idem.

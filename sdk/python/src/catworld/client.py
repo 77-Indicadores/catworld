@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib as _hashlib
 import json as _json
 import logging
+from contextlib import closing as _closing
+import random as _random
 import re
 import time as _time
 import unicodedata as _unicodedata
@@ -27,6 +29,9 @@ logger = logging.getLogger("catworld")
 logger.addHandler(logging.NullHandler())
 
 _PAGE_SIZE = 10_000
+_RETRY_STATUS = {429, 503}  # servidor ocupado / limite: a requisicao nao foi executada
+_RETRY_BASE = 1.0           # backoff exponencial (s) quando o servidor nao manda Retry-After
+_RETRY_MAX_WAIT = 60.0      # teto de uma espera
 _TIME_RE = re.compile(r"^1970-01-01T(\d{2}:\d{2}:\d{2})")
 _UPLOAD_TERMINAL_STATUSES = {"COMPLETED", "FAILED"}
 
@@ -112,7 +117,13 @@ class QueryResult(dict):
 
 
 class CatworldClient:
-    def __init__(self, base_url: str, token: str, timeout: float = 30):
+    def __init__(self, base_url: str, token: str, timeout: float = 30, max_retries: int = 5):
+        """
+        Args:
+            max_retries: Novas tentativas quando o servidor responde 429/503 (ocupado ou limite atingido).
+                Espera o ``Retry-After`` do servidor; sem ele, backoff exponencial com jitter. 0 desliga.
+        """
+        self.max_retries = max(0, int(max_retries))
         self._client = httpx.Client(
             base_url=base_url.rstrip("/"),
             headers={"Authorization": f"Bearer {token}"},
@@ -446,7 +457,16 @@ class CatworldClient:
         """
         count = 0
         got_done = False
-        with self._client.stream("POST", "/api/v1/queries", json=payload, timeout=None) as response:
+        attempt = 0
+        while True:
+            response = self._client.send(self._client.build_request("POST", "/api/v1/queries", json=payload, timeout=None), stream=True)
+            # 429/503 chega antes de qualquer linha: a consulta nao rodou, repetir e seguro.
+            if not self._should_retry(response, attempt):
+                break
+            response.close()
+            self._wait_retry(response, attempt, "POST", "/api/v1/queries")
+            attempt += 1
+        with _closing(response):  # garante o close do stream mesmo com erro no meio
             if not response.is_success:
                 body = response.read()
                 try:
@@ -979,6 +999,29 @@ class CatworldClient:
         if tail:
             yield tail
 
+    def _retry_delay(self, response: httpx.Response, attempt: int) -> float:
+        """Quanto esperar antes da proxima tentativa: ``Retry-After`` do servidor (+ jitter pequeno para
+        clientes que tomaram 429 juntos nao voltarem juntos) ou backoff exponencial com jitter total."""
+        header = response.headers.get("retry-after")
+        try:
+            server_wait = float(header) if header is not None else None
+        except ValueError:
+            server_wait = None
+        if server_wait is not None and server_wait >= 0:
+            return min(server_wait, _RETRY_MAX_WAIT) + _random.uniform(0, 1)
+        return _random.uniform(0, min(_RETRY_MAX_WAIT, _RETRY_BASE * (2 ** attempt)))
+
+    def _should_retry(self, response: httpx.Response, attempt: int) -> bool:
+        return response.status_code in _RETRY_STATUS and attempt < self.max_retries
+
+    def _wait_retry(self, response: httpx.Response, attempt: int, method: str, path: str) -> None:
+        delay = self._retry_delay(response, attempt)
+        logger.warning(
+            "Servidor ocupado (HTTP %s) em %s %s; nova tentativa %s/%s em %.1fs",
+            response.status_code, method, path, attempt + 1, self.max_retries, delay,
+        )
+        _time.sleep(delay)
+
     def _request(self, method: str, path: str, **kwargs) -> Any:
         return self._request_full(method, path, **kwargs)["data"]
 
@@ -986,12 +1029,19 @@ class CatworldClient:
         """Como _request, mas devolve o corpo completo {"data", "meta", "error"} —
         usado quando o chamador precisa do `meta` (ex: changes(), que lê removedKeys/
         nextSince de lá)."""
-        try:
-            response = self._client.request(method, path, **kwargs)
-        except httpx.TimeoutException as exc:
-            raise QueryTimeoutError(f"Tempo limite excedido ao conectar com o servidor: {exc}") from exc
-        except httpx.HTTPError as exc:
-            raise ConnectionError(f"Falha de conexão com o servidor: {exc}") from exc
+        attempt = 0
+        while True:
+            try:
+                response = self._client.request(method, path, **kwargs)
+            except httpx.TimeoutException as exc:
+                raise QueryTimeoutError(f"Tempo limite excedido ao conectar com o servidor: {exc}") from exc
+            except httpx.HTTPError as exc:
+                raise ConnectionError(f"Falha de conexão com o servidor: {exc}") from exc
+            # 429/503: a requisicao NAO foi executada (limite ou fila cheia) — repetir e seguro, inclusive POST.
+            if not self._should_retry(response, attempt):
+                break
+            self._wait_retry(response, attempt, method, path)
+            attempt += 1
 
         if response.is_success:
             body = response.json()

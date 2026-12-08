@@ -17,6 +17,7 @@ import { paginationWarnings } from "@/server/sql-contract/query-shape";
 import { resolveQueryScope } from "@/server/auth/permissions";
 import {
   acquireQuerySlot,
+  priorityForActor,
   releaseQuerySlot,
   checkRateLimit,
   queryCacheKey,
@@ -28,7 +29,7 @@ export async function POST(request: NextRequest) {
   try {
     const actor = await resolveActor(request);
 
-    // Rate limit: 60 req/min por token
+    // Trava anti-loop por principal (a protecao real e a fila de slots abaixo)
     checkRateLimit(actor.principal, "query");
 
     const input = z.object({
@@ -56,7 +57,7 @@ export async function POST(request: NextRequest) {
 
     // ── Modo streaming (sem limite de linhas, 1 request, NDJSON) ─────────────
     if (input.stream) {
-      acquireQuerySlot();
+      await acquireQuerySlot(priorityForActor(actor), request.signal);
       const streamTimeout = 300; // streaming sempre usa o máximo — sem paginação, sem timeout curto
       // O slot vale ate o stream terminar ou ser cancelado (nao ate a rota devolver a Response).
       let handedOff = false;
@@ -116,8 +117,8 @@ export async function POST(request: NextRequest) {
       return res;
     }
 
-    // Semáforo: limita concorrência global
-    acquireQuerySlot();
+    // Semáforo: limita concorrência global (espera na fila por prioridade em vez de falhar na hora)
+    await acquireQuerySlot(priorityForActor(actor), request.signal);
 
     let result: QueryResult;
 

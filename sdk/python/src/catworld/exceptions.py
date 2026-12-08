@@ -50,6 +50,14 @@ class UploadError(CatworldError):
     """Erro durante o processamento do upload."""
 
 
+class RateLimitError(CatworldError):
+    """Servidor ocupado ou limite de requisicoes atingido (HTTP 429/503) mesmo apos as novas tentativas."""
+
+    def __init__(self, message: str, code: str | None = None, retry_after: float | None = None):
+        super().__init__(message, code=code)
+        self.retry_after = retry_after
+
+
 class ConnectionError(CatworldError):
     """Falha de rede ou erro inesperado do servidor."""
 
@@ -71,6 +79,8 @@ _CODE_MAP: dict[str, type[CatworldError]] = {
     "UNSAFE_SQL": UnsafeSqlError,
     "QUERY_TIMEOUT": QueryTimeoutError,
     "INTERNAL_ERROR": ConnectionError,
+    "RATE_LIMIT_EXCEEDED": RateLimitError,
+    "TOO_MANY_CONCURRENT_QUERIES": RateLimitError,
 }
 
 

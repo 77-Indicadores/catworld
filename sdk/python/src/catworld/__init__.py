@@ -7,6 +7,7 @@ from .exceptions import (
     NotFoundError,
     PermissionDeniedError,
     QueryTimeoutError,
+    RateLimitError,
     TableNotFoundError,
     UnsafeSqlError,
     UploadError,
@@ -25,6 +26,7 @@ __all__ = [
     "ValidationError",
     "UnsafeSqlError",
     "QueryTimeoutError",
+    "RateLimitError",
     "UploadError",
     "ConnectionError",
 ]

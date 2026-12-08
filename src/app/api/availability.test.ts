@@ -20,7 +20,7 @@ import { GET as live } from "./health/live/route";
 import { GET as ready } from "./health/ready/route";
 import { GET as status } from "./health/status/route";
 import { ApiError, handleApiError, isQueryTimeout, publicQueryErrorMessage } from "@/server/http";
-import { acquireQuerySlot, checkRateLimit, releaseQuerySlot } from "@/server/query/protection";
+import { acquireQuerySlot, checkRateLimit, getQueryQueueStats, getRateLimitStatus, releaseQuerySlot } from "@/server/query/protection";
 import { getWorkerConfig, invalidateWorkerConfigCache } from "@/server/worker/config";
 
 const DB_ERROR = new Error("getaddrinfo ENOTFOUND db-interno.prod.example:5432");
@@ -99,22 +99,61 @@ describe("erros previsiveis", () => {
 });
 
 describe("sobrecarga previsivel (429 com Retry-After)", () => {
-  it("semaforo de consultas: 429 no teto e recupera ao liberar", () => {
-    let acquired = 0;
+  it("semaforo de consultas: no teto ESPERA na fila e entra quando um slot libera", async () => {
+    const max = getQueryQueueStats().maxConcurrent;
+    for (let i = 0; i < max; i++) await acquireQuerySlot();
+    let entered = false;
+    const waiting = acquireQuerySlot("batch").then(() => { entered = true; });
+    await Promise.resolve();
+    expect(entered).toBe(false);
+    expect(getQueryQueueStats().queued).toBe(1);
+    releaseQuerySlot(); // slot passa direto para quem esperava
+    await waiting;
+    expect(entered).toBe(true);
+    expect(getQueryQueueStats().active).toBe(max);
+    for (let i = 0; i < max; i++) releaseQuerySlot();
+    expect(getQueryQueueStats().active).toBe(0);
+  });
+  it("fila por prioridade: tela interativa passa na frente de export e de integracao", async () => {
+    const max = getQueryQueueStats().maxConcurrent;
+    for (let i = 0; i < max; i++) await acquireQuerySlot();
+    const order: string[] = [];
+    const p1 = acquireQuerySlot("export").then(() => order.push("export"));
+    const p2 = acquireQuerySlot("batch").then(() => order.push("batch1"));
+    const p3 = acquireQuerySlot("interactive").then(() => order.push("interactive"));
+    const p4 = acquireQuerySlot("batch").then(() => order.push("batch2"));
+    for (let i = 0; i < 4; i++) { releaseQuerySlot(); await Promise.resolve(); await Promise.resolve(); }
+    await Promise.all([p1, p2, p3, p4]);
+    expect(order).toEqual(["interactive", "batch1", "batch2", "export"]);
+    for (let i = 0; i < max; i++) releaseQuerySlot();
+  });
+  it("fila: 429 com Retry-After quando a espera estoura, e quem desiste sai da fila", async () => {
+    vi.useFakeTimers();
+    const max = getQueryQueueStats().maxConcurrent;
     try {
-      for (let i = 0; i < 100; i++) { acquireQuerySlot(); acquired++; }
-    } catch (e) {
-      expect(e).toMatchObject({ status: 429, code: "TOO_MANY_CONCURRENT_QUERIES" });
+      for (let i = 0; i < max; i++) await acquireQuerySlot();
+      const timedOut = acquireQuerySlot("batch").catch((e) => e);
+      vi.advanceTimersByTime(getQueryQueueStats().queueWaitMs + 1);
+      const err = await timedOut;
+      expect(err).toMatchObject({ status: 429, code: "TOO_MANY_CONCURRENT_QUERIES" });
+      expect(Number((await handleApiError(err)).headers.get("Retry-After"))).toBeGreaterThan(0);
+
+      const ac = new AbortController();
+      const aborted = acquireQuerySlot("batch", ac.signal).catch((e) => e);
+      expect(getQueryQueueStats().queued).toBe(1);
+      ac.abort();
+      expect(await aborted).toMatchObject({ code: "TOO_MANY_CONCURRENT_QUERIES" });
+      expect(getQueryQueueStats().queued).toBe(0);
+    } finally {
+      for (let i = 0; i < max; i++) releaseQuerySlot();
+      vi.useRealTimers();
     }
-    expect(acquired).toBeGreaterThan(0);
-    releaseQuerySlot();
-    expect(() => acquireQuerySlot()).not.toThrow();
-    for (let i = 0; i < acquired; i++) releaseQuerySlot();
   });
   it("rate limit: 429 RATE_LIMIT_EXCEEDED com Retry-After e libera depois da janela", async () => {
     vi.useFakeTimers();
     try {
-      for (let i = 0; i < 60; i++) checkRateLimit("cw_t_avail", "query");
+      const { limit } = getRateLimitStatus("cw_t_avail", "query");
+      for (let i = 0; i < limit; i++) checkRateLimit("cw_t_avail", "query");
       let err: unknown;
       try { checkRateLimit("cw_t_avail", "query"); } catch (e) { err = e; }
       expect(err).toMatchObject({ status: 429, code: "RATE_LIMIT_EXCEEDED" });
@@ -128,7 +167,8 @@ describe("sobrecarga previsivel (429 com Retry-After)", () => {
     }
   });
   it("rate limit e por principal: um cliente no teto nao bloqueia outro", () => {
-    for (let i = 0; i < 60; i++) checkRateLimit("cw_t_a", "upload");
+    const { limit } = getRateLimitStatus("cw_t_a", "upload");
+    for (let i = 0; i < limit; i++) checkRateLimit("cw_t_a", "upload");
     expect(() => checkRateLimit("cw_t_a", "upload")).toThrow();
     expect(() => checkRateLimit("cw_t_b", "upload")).not.toThrow();
   });

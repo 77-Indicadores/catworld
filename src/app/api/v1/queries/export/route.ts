@@ -37,7 +37,7 @@ export async function POST(r: NextRequest) {
 
     const iso = input.dateFormat === "iso";
     const LIMIT = 10000;
-    acquireQuerySlot();
+    await acquireQuerySlot("export", r.signal);
     let result;
     try {
       result = await runStorageQuery({ actor, accessible: scope.accessible, sql: input.sql, timeout: 120, limit: LIMIT, schemas, storageServerId, normalize: iso });

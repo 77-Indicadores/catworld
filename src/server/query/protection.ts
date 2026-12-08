@@ -1,8 +1,8 @@
 /**
  * Proteções para o endpoint de queries:
- *  1. Semáforo de concorrência global (máx N queries simultâneas)
+ *  1. Semáforo de concorrência global (máx N queries simultâneas) com fila por prioridade
  *  2. Cache de resultado em memória com TTL (LRU simples)
- *  3. Rate limit por token/principal (sliding window)
+ *  3. Rate limit por token/principal (sliding window) — só trava anti-loop
  */
 
 import { createHash } from "crypto";
@@ -12,15 +12,25 @@ import { ApiError } from "@/server/http";
 // Configuração
 // ─────────────────────────────────────────────────────────────────────────────
 
-const MAX_CONCURRENT    = 8;          // máx queries simultâneas globais
+// Ferramenta interna: o objetivo e proteger o banco, nao repartir cota entre clientes. O controle principal e a
+// CARGA (slots de consulta + fila com prioridade); o limite por minuto e so trava contra loop descontrolado.
+// Todos ajustaveis por variavel de ambiente sem deploy de codigo.
+function envInt(name: string, fallback: number): number {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+const MAX_CONCURRENT    = envInt("CATWORLD_MAX_CONCURRENT_QUERIES", 8);  // máx queries simultâneas globais
+const QUEUE_MAX         = envInt("CATWORLD_QUERY_QUEUE_MAX", 200);       // máx requisições esperando slot
+const QUEUE_WAIT_MS     = envInt("CATWORLD_QUERY_QUEUE_WAIT_MS", 30_000); // espera máx na fila antes do 429
 const CACHE_TTL_MS      = 5 * 60_000; // TTL padrão do cache: 5 minutos
 const CACHE_MAX_ENTRIES = 200;        // máx entradas no cache (LRU)
 const RATE_WINDOW_MS    = 60_000;     // janela do rate limit: 1 minuto
-const RATE_LIMIT_QUERY  = 60;         // req/min por token — /api/v1/queries
-const RATE_LIMIT_UPLOAD = 60;         // req/min por token — criacao de uploads
+// Varias aplicacoes dividem o mesmo token: 60/min por principal estourava com uso legitimo. Agora e trava anti-loop.
+const RATE_LIMIT_QUERY  = envInt("CATWORLD_RATE_LIMIT_QUERY", 1200);   // req/min por principal — /api/v1/queries
+const RATE_LIMIT_UPLOAD = envInt("CATWORLD_RATE_LIMIT_UPLOAD", 300);   // req/min por principal — criacao de uploads
 // Protecao contra loop descontrolado, nao contra uso legitimo: SDK paginando tabelas grandes faz dezenas de
 // requisicoes por segundo. (OData fica fora: o Power BI pagina muito e rapido.)
-const RATE_LIMIT_DEFAULT = 2400;      // req/min por principal — demais rotas
+const RATE_LIMIT_DEFAULT = envInt("CATWORLD_RATE_LIMIT_DEFAULT", 2400); // req/min por principal — demais rotas
 
 // O limite de linhas (10.000) não protege contra colunas muito largas
 // (NVARCHAR(MAX)/TEXT sem teto de tamanho) — um resultado "dentro do limite
@@ -42,23 +52,82 @@ export function approxRowBytes(row: Record<string, unknown>): number {
 
 let activeQueries = 0;
 
-export function acquireQuerySlot(): void {
-  if (activeQueries >= MAX_CONCURRENT) {
-    throw new ApiError(
-      429,
-      "TOO_MANY_CONCURRENT_QUERIES",
-      `Servidor ocupado: ${MAX_CONCURRENT} queries em execução. Tente novamente em instantes.`,
-    );
-  }
-  activeQueries++;
+/**
+ * Prioridade na fila de slots (menor = atende antes): tela interativa (sessao de usuario) > integracao
+ * (token: ETL, sync, dashboards externos) > exportacao de arquivo. Mesma prioridade: ordem de chegada.
+ */
+export type QueryPriority = "interactive" | "batch" | "export";
+const PRIORITY_RANK: Record<QueryPriority, number> = { interactive: 0, batch: 1, export: 2 };
+
+type Waiter = { rank: number; seq: number; grant: () => void };
+const waiters: Waiter[] = [];
+let waiterSeq = 0;
+
+function busyError(reason: string): ApiError {
+  return new ApiError(
+    429,
+    "TOO_MANY_CONCURRENT_QUERIES",
+    `Servidor ocupado: ${reason}. Tente novamente em instantes.`,
+    { retryAfterSeconds: 5, limit: MAX_CONCURRENT, queued: waiters.length },
+  );
 }
 
+/**
+ * Pega um slot de consulta. Sem slot livre, ESPERA na fila (por prioridade) ate `QUEUE_WAIT_MS` em vez de
+ * falhar na hora — picos curtos deixam de virar erro. So da 429 (com Retry-After) se a fila estiver cheia,
+ * se a espera estourar ou se o cliente desistir (`signal`).
+ */
+export async function acquireQuerySlot(priority: QueryPriority = "batch", signal?: AbortSignal): Promise<void> {
+  if (activeQueries < MAX_CONCURRENT && waiters.length === 0) {
+    activeQueries++;
+    return;
+  }
+  if (waiters.length >= QUEUE_MAX) throw busyError(`${MAX_CONCURRENT} consultas em execução e ${waiters.length} na fila`);
+  if (signal?.aborted) throw busyError("requisição cancelada enquanto aguardava");
+
+  await new Promise<void>((resolve, reject) => {
+    const waiter: Waiter = { rank: PRIORITY_RANK[priority], seq: waiterSeq++, grant: () => { cleanup(); resolve(); } };
+    const leave = (reason: string) => {
+      const i = waiters.indexOf(waiter);
+      if (i >= 0) waiters.splice(i, 1);
+      cleanup();
+      reject(busyError(reason));
+    };
+    const timer = setTimeout(() => leave(`fila de espera excedeu ${Math.round(QUEUE_WAIT_MS / 1000)}s`), QUEUE_WAIT_MS);
+    const onAbort = () => leave("requisição cancelada enquanto aguardava");
+    function cleanup() {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+    // Insere mantendo a ordem (rank, seq): o primeiro da lista e o proximo a ser atendido.
+    let i = waiters.length;
+    while (i > 0 && (waiters[i - 1]!.rank > waiter.rank)) i--;
+    waiters.splice(i, 0, waiter);
+  });
+}
+
+/** Libera o slot: se ha alguem na fila, o slot passa direto para o de maior prioridade (nao volta ao pool). */
 export function releaseQuerySlot(): void {
+  const next = waiters.shift();
+  if (next) {
+    next.grant();
+    return;
+  }
   activeQueries = Math.max(0, activeQueries - 1);
 }
 
 export function getActiveQueryCount(): number {
   return activeQueries;
+}
+
+export function getQueryQueueStats() {
+  return { active: activeQueries, maxConcurrent: MAX_CONCURRENT, queued: waiters.length, queueMax: QUEUE_MAX, queueWaitMs: QUEUE_WAIT_MS };
+}
+
+/** Prioridade pela identidade: sessao de usuario = tela interativa; token = integracao. */
+export function priorityForActor(actor: { type: "user" | "token" }): QueryPriority {
+  return actor.type === "user" ? "interactive" : "batch";
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
