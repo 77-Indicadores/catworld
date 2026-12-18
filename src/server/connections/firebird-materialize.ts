@@ -221,9 +221,7 @@ END`,
   },
   {
     // Mesma familia (modulo `rfunc`), achada testando `razaoconsolidada`/`col_3_17_contasreceber`: LASTDAY(d)
-    // RETURNS TIMESTAMP — ultimo dia do mes de `d`. Semantica padrao, sem ambiguidade (ao contrario de
-    // DTPAGAMENTO/PARSE/LONGPARSE/ROUND2/STRCOUNT, tambem ausentes mas cuja logica de negocio exata nao da
-    // pra inferir com confianca so pelo ponto de chamada — ver relatorio ao usuario, nao implementados aqui).
+    // RETURNS TIMESTAMP — ultimo dia do mes de `d`. Semantica padrao, sem ambiguidade.
     name: "LASTDAY",
     argCount: 1,
     ddl: `CREATE OR ALTER FUNCTION LASTDAY (D TIMESTAMP)
@@ -365,9 +363,47 @@ BEGIN
   RETURN CNT;
 END`,
   },
+  {
+    // LONGPARSE(LISTA, N, DELIMS, VAZIOS) RETURNS VARCHAR — bloqueava o Follow-Up de OFs do Siecon
+    // (S_SPR_FOLLOWUPPEDSTATUS, S_SPR_PEDPENDENTE). Apesar do nome, NAO e o PARSE com texto maior: o catalogo
+    // aponta para o entrypoint `fn_wordnum` da `rfunc` (fonte publica: GDKsoftware/rfunc-udf, rstring.c), com a
+    // ordem dos argumentos diferente. Devolve o N-esimo item (1-based), '' quando passa do ultimo; DELIMS e um
+    // CONJUNTO de caracteres separadores; VAZIOS = 0 ignora itens vazios (separadores seguidos contam como um),
+    // <> 0 conta os vazios. Conferido contra o backup da Jacy (2026-12-18): mesmos pedidos das tabelas-base.
+    name: "LONGPARSE",
+    argCount: 4,
+    ddl: `CREATE OR ALTER FUNCTION LONGPARSE (LISTA VARCHAR(16383), N INTEGER, DELIMS VARCHAR(31), VAZIOS SMALLINT)
+RETURNS VARCHAR(16383)
+AS
+DECLARE VARIABLE I INTEGER = 1;
+DECLARE VARIABLE INI INTEGER = 1;
+DECLARE VARIABLE TAM INTEGER;
+DECLARE VARIABLE R INTEGER = 0;
+BEGIN
+  IF (LISTA IS NULL OR N IS NULL OR N < 1) THEN
+    RETURN '';
+  TAM = CHAR_LENGTH(LISTA);
+  WHILE (I <= TAM + 1) DO
+  BEGIN
+    IF (I > TAM OR POSITION(SUBSTRING(LISTA FROM I FOR 1) IN COALESCE(DELIMS, '')) > 0) THEN
+    BEGIN
+      IF (I > INI OR COALESCE(VAZIOS, 0) <> 0) THEN
+      BEGIN
+        R = R + 1;
+        IF (R = N) THEN
+          RETURN SUBSTRING(LISTA FROM INI FOR I - INI);
+      END
+      INI = I + 1;
+    END
+    I = I + 1;
+  END
+  RETURN '';
+END`,
+  },
 ] as const;
 
-async function patchLegacyUdfShims(db: Firebird.Database): Promise<void> {
+/** Exportada so para o teste contra um Firebird real (firebird-udf-shims.test.ts). */
+export async function patchLegacyUdfShims(db: Firebird.Database): Promise<void> {
   for (const shim of LEGACY_UDF_SHIMS) {
     try {
       const rows = await db.queryAsync<{ "RDB$MODULE_NAME": string | null; N: number }>(
