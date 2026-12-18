@@ -1,239 +1,468 @@
-# Guia operacional do Catworld (para Claude e para gente)
+# O Códex do Catworld — queries do Firebird, à prova de erro
 
-Como o Catworld funciona e como **montar, cadastrar, editar, recarregar e apagar** queries/tabelas sem quebrar
-painel de cliente. Escrito a partir de operações reais (TMK, Esfera, Bailon, Jacy). Detalhe de cada contrato está
-nos outros arquivos de `docs/` — aqui é o mapa e o passo a passo.
+Manual para o **Claude** criar, testar, editar, recarregar e remover queries que leem o banco **Firebird** de um
+cliente, usando só o Catworld em produção: pela **API** (com token) ou pela **tela** (navegador, com a pessoa logada).
+Você **não precisa nem deve** abrir o código do projeto Catworld.
 
-> Produção: `https://catworld.77indicadores.com.br` · Deploy: Coolify em `https://app.77indicadores.com.br/`
-> (push na `master` dispara o deploy sozinho; leva ~5 min).
+Leia na ordem. Não pule o Capítulo 0. Cada passo tem um **✔ Confira**: só avance quando ele bater.
+
+> Endereço: `https://catworld.77indicadores.com.br` — toda rota `/api/v1/...` abaixo é relativa a ele.
 
 ---
 
-## 1. Modelo mental (5 minutos)
+## Capítulo 0 — Os Mandamentos
+
+1. **Nunca digite senha nem token.** Nem no login, nem em formulário, nem em comando. Quem digita é a pessoa.
+2. **Nunca peça para colarem token ou senha no chat.** Token vai para um arquivo local fora do git.
+3. **Antes de mexer, fotografe:** linhas, colunas e data da última carga da tabela (Capítulo 4). Sem foto, não há como
+   provar que nada quebrou.
+4. **Teste toda query antes de salvar** (Capítulo 6). Query não testada não entra.
+5. **Nunca mude nome de tabela ou de coluna sem avisar**: painel, Power BI e scripts leem por nome e quebram calados.
+6. **Remover fonte apaga a tabela junto, para sempre.** Mostre a lista, espere um "sim" explícito.
+7. **Uma alteração por vez.** Crie/edite uma fonte, espere `completed`, confira, só então a próxima.
+8. **`completed` não é sucesso.** Sucesso é linhas e colunas batendo com o esperado.
+9. **Dois dialetos:** a query da fonte é **Firebird**; a query de conferência é **do Catworld** (outro SQL).
+   Não misture (Capítulo 5 e 11).
+10. **Na dúvida, pare e pergunte.** Errar em produção custa mais que uma pergunta.
+
+---
+
+## Capítulo 1 — Por onde entrar (árvore de decisão)
 
 ```
-Projeto (cliente: TMK-CONSTRUTORA, ESFERA, BAILON...)
- └─ Dataset (FTP, GERAL, LOJA 2...)  ──►  1 schema SQL no storage (ex.: d_tmk_construtora_ftp)
-     └─ Tabela (dre_obras_mensal, cpcr_3_4...)
-          └─ origem: UMA destas
-               • Fonte (DatasetSource) — lê de uma Conexão (banco do cliente)
-               • Upload — CSV/XLSX enviado (UI ou API)
-               • Derivada — SQL sobre tabelas do próprio Catworld
-Conexão (Connection): Postgres | SQL Server | Firebird via FTP
+Existe um arquivo de token (ex.: .env.catworld.local com CATWORLD_TOKEN=) na máquina?
+├─ SIM → teste:  GET /api/v1/projects
+│        ├─ 200 com a lista       → use a API (Capítulo 3.2). Para rotas ADMIN, use também a tela.
+│        ├─ 401 INVALID_TOKEN     → token vencido/revogado → peça um novo (Capítulo 2.3)
+│        └─ 403 / projeto ausente → token sem acesso a esse projeto → peça um com escopo certo
+└─ NÃO → use a TELA (Capítulo 2.1). A pessoa faz o login; você opera.
+         Quer API depois? Um ADMIN cria o token na tela (Capítulo 2.3).
+
+A tarefa precisa de TESTAR query, ver tabelas do Firebird ou mexer em CONEXÃO?
+└─ Essas rotas são só de ADMIN e o token não serve → precisa da TELA com usuário ADMIN logado.
 ```
 
-- **Schema do dataset**: nunca adivinhe. Leia `schemaName` em `GET /api/v1/datasets/:id`. Em geral é
-  `d_<projeto>_<dataset>` em minúsculas, mas há exceções (ex.: LICITACAO do TMK).
-- **Fonte `extract`**: copia os dados para o storage do Catworld (tabela física). Atualiza por cron, por
-  "Atualizar" manual, ou — no Firebird via FTP — sozinha quando chega backup novo.
-- **Fonte `live`**: não copia nada; cada consulta vai na origem na hora. A tela mostra "Ao vivo" (não tem data de
-  atualização). Não existe live para Firebird.
-- **Fonte por `table`** (escolhe tabela da origem) vs **por `query`** (SQL livre, nome da tabela é obrigatório).
-- Cada fonte é dona de **exatamente uma** tabela. Criar uma fonte com o **mesmo nome** de uma tabela de upload que
-  já existe faz a fonte **assumir** essa tabela (sem apagar antes, sem o painel ficar sem a tabela).
+| Ação | Token (WRITE no projeto) | Tela com usuário comum | Tela com ADMIN |
+|---|:-:|:-:|:-:|
+| Listar projetos, datasets, fontes, tabelas | ✔ | ✔ | ✔ |
+| Ler dados (`/queries`) | ✔ | ✔ | ✔ |
+| Criar / editar / atualizar / pausar / remover **fonte** | ✔ | ✔ (com escrita) | ✔ |
+| **Testar query** (descrever colunas), listar tabelas/colunas do Firebird | ✘ | ✘ | ✔ |
+| Ver / criar / editar / testar **conexão** | ✘ | ✘ | ✔ |
+| Criar **token** | ✘ | ✘ | ✔ |
+| Excluir tabela que não é de fonte | ✘ | ✘ | ✔ |
 
-## 2. Acesso: quem pode o quê
+---
 
-| Ação | Precisa |
+## Capítulo 2 — Entrar abençoado (login e token)
+
+### 2.1 Login pela tela (sem token)
+
+1. Abra `https://catworld.77indicadores.com.br/login` no navegador (Claude in Chrome).
+2. A tela pede **Email** e **Senha**. **Pare aqui** e diga à pessoa: *"Faça o login nesta aba; me avise quando
+   terminar."* Não preencha nada, nem o email.
+3. Quando ela avisar, recarregue a página.
+
+✔ **Confira:** você está fora da tela de login (vê a lista de projetos). Teste a sessão no `javascript_tool`:
+```js
+await fetch('/api/v1/projects').then(r => r.status)   // 200 = logado
+```
+✔ **É ADMIN?** `await fetch('/api/v1/connections').then(r => r.status)` → `200` = ADMIN; `403` = usuário comum.
+
+A sessão dura algumas horas. Se uma chamada voltar `401 UNAUTHENTICATED`, peça o login de novo (mesmo passo 2).
+
+### 2.2 Usar um token que já existe
+
+O token fica num arquivo local ignorado pelo git (ex.: `.env.catworld.local`, linha `CATWORLD_TOKEN=...`).
+**Não leia o valor em voz alta, não imprima, não copie para outro lugar.** Só o use via helper (Capítulo 3.2).
+
+### 2.3 Criar um token (precisa de ADMIN logado na tela)
+
+Guie a pessoa — ela clica, ela copia:
+
+1. **Configurações → Tokens de API** (ou direto `/tokens`) → **Novo token**.
+2. Nome descritivo (ex.: `claude-tmk-fontes`).
+3. **Escopo:** o menor que resolve — `DATASET` (um dataset), `PROJECT` (um projeto) ou `GLOBAL` (tudo; evite).
+4. **Permissão:** `WRITE` para criar/editar fontes; `READ` só para ler dados.
+5. Validade: prefira com data de expiração.
+6. O segredo aparece **uma única vez**. A pessoa cola no arquivo `.env.catworld.local` como
+   `CATWORLD_TOKEN=<segredo>` e salva. Você não vê o valor.
+
+✔ **Confira:** `bash get.sh /api/v1/projects` devolve `200` com o projeto esperado.
+
+---
+
+## Capítulo 3 — Ferramentas
+
+### 3.1 Pela tela
+
+- Navegação: **Projetos → (projeto) → (dataset)**. Dentro do dataset: abas **Tabelas**, **Fontes**, **Derivadas**.
+- Conexões: **Configurações → Conexões externas** (só ADMIN).
+- Para chamar a API com a sessão logada: `fetch('/api/v1/...')` no `javascript_tool`.
+
+### 3.2 Pela API (terminal)
+
+Salve no scratchpad e ajuste o caminho do arquivo do token:
+
+```bash
+# get.sh   — uso: bash get.sh /api/v1/datasets/<id>
+TOKEN="$(grep -E '^CATWORLD_TOKEN=' /caminho/.env.catworld.local | cut -d= -f2-)"
+printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -sS --max-time 120 -K - \
+  "https://catworld.77indicadores.com.br$1"
+```
+
+```bash
+# send.sh  — uso: bash send.sh POST|PATCH|DELETE /api/v1/... corpo.json
+TOKEN="$(grep -E '^CATWORLD_TOKEN=' /caminho/.env.catworld.local | cut -d= -f2-)"
+printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -sS --max-time 400 -K - -X "$1" \
+  -H 'content-type: application/json' --data-binary "@$3" "https://catworld.77indicadores.com.br$2"
+```
+
+```python
+# corpo.py — gera o JSON do corpo sem erro de aspas/acentos/quebras de linha
+import json, pathlib
+sql = pathlib.Path("query.sql").read_text(encoding="utf-8")
+pathlib.Path("corpo.json").write_text(json.dumps({"sourceSql": sql}, ensure_ascii=False), encoding="utf-8")
+```
+
+- Token por `-K -` (entrada padrão): não aparece na lista de processos.
+- **Corpo sempre por arquivo** e gerado com `json.dumps`. SQL passado na linha de comando chega cortado
+  (`INVALID_JSON`), principalmente no Windows.
+- Toda resposta vem como `{ "data": ..., "meta": ..., "error": ... }`. Erro: leia `error.code` e `error.message`.
+- `429` = servidor ocupado: espere os segundos do cabeçalho `Retry-After` e repita. Não dispare dezenas em paralelo.
+
+---
+
+## Capítulo 4 — Reconhecimento (antes de qualquer mudança)
+
+### 4.1 Achar os IDs
+
+```
+GET /api/v1/projects                → projetos (id, name, slug)
+GET /api/v1/projects/:id            → o projeto com seus datasets (id, name) e tabelas
+GET /api/v1/datasets/:id            → schemaName e tables[] (name, rowCount, lastDataAt, columns, source)
+GET /api/v1/datasets/:id/sources    → fontes (id, name, mode, lastStatus, lastRowCount, lastError, connection)
+GET /api/v1/dataset-sources/:id     → uma fonte em detalhe (sourceSql, refreshCron, active, lastStatus...)
+GET /api/v1/connections             → (ADMIN) conexões; Firebird tem provider "firebird-ftp"
+```
+
+- **Schema:** nunca adivinhe; leia `schemaName`. Costuma ser `d_<projeto>_<dataset>`, mas há exceções.
+- `tables[].source == null` → tabela de upload (ou derivada), não de fonte.
+- Conexão certa = a do FTP **daquele cliente** (nome e caminho remoto batem). Na dúvida, pergunte.
+
+### 4.2 A foto (obrigatória)
+
+Para cada tabela que você vai tocar, anote antes:
+
+| Item | De onde |
 |---|---|
-| Ler dados (`POST /queries`), listar datasets/fontes, criar/editar/atualizar/remover **fonte** | Token de API ou sessão com acesso WRITE ao projeto |
-| Conexões (listar, criar, testar, **sondar colunas de uma query**, listar tabelas da origem) | **ADMIN** (sessão do navegador logado como admin) |
-| **Apagar tabela** (`DELETE /tables/:id`) | **ADMIN** |
-| Uploads (`GET /uploads`) | lista os uploads de **todos os projetos que o token enxerga** (os 100 mais recentes) — parâmetro `datasetId` na URL é ignorado; filtre pelo campo `datasetId` de cada item |
+| Nome da tabela e `schemaName` | `GET /datasets/:id` |
+| `rowCount` e `lastDataAt` | idem |
+| Lista de colunas (nome e tipo) | idem, `tables[].columns` |
+| `sourceSql` atual (se for fonte) | `GET /dataset-sources/:id` — **guarde num arquivo**: é o seu backup |
+| Totais de controle (ex.: soma de valor, contagem por mês) | `POST /queries` (Capítulo 11) |
+| Quem consome | pergunte à pessoa (painéis, Power BI, scripts) |
 
-Dois jeitos de chamar a API:
+---
 
-1. **Token** (terminal/scripts): `Authorization: Bearer <token>`. Token fica num arquivo ignorado pelo git
-   (ex.: `.env.catworld.local` com `CATWORLD_TOKEN=`). Quem cria o token é a pessoa, em Configurações → Tokens.
-   Nunca digite/cole senha ou token você mesmo; peça para a pessoa colocar no arquivo.
-2. **Sessão do navegador** (Claude in Chrome, logado como admin): `fetch('/api/v1/...')` via `javascript_tool`.
-   Necessário para rotas ADMIN. Ver §8 sobre como não travar a aba.
+## Capítulo 5 — Escrever a query (dialeto Firebird)
 
-### Helpers de terminal (copie para o scratchpad)
+A query da fonte roda **dentro da cópia do Firebird do cliente**. Use Firebird, não T-SQL nem Postgres.
 
-```bash
-# api_get.sh  — uso: bash api_get.sh /api/v1/datasets/<id>
-TOKEN="$(grep -E '^CATWORLD_TOKEN=' /caminho/catworld/.env.catworld.local | cut -d= -f2-)"
-printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -sS --max-time 120 -K - "https://catworld.77indicadores.com.br$1"
-```
+### 5.1 Tradução rápida
 
-```bash
-# api_post_file.sh — uso: bash api_post_file.sh /api/v1/... corpo.json   (troque -X/--data-binary para PATCH)
-TOKEN="$(grep -E '^CATWORLD_TOKEN=' /caminho/catworld/.env.catworld.local | cut -d= -f2-)"
-printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -sS --max-time 400 -K - \
-  -H 'content-type: application/json' --data-binary "@$2" "https://catworld.77indicadores.com.br$1"
-```
+| Você pensou em... | No Firebird é |
+|---|---|
+| `SELECT TOP 100` | `SELECT FIRST 100` (pular: `SKIP 50`) |
+| `LIMIT 100` | `FIRST 100` |
+| `GETDATE()` / `NOW()` | `CURRENT_DATE` / `CURRENT_TIMESTAMP` |
+| `'2026-01-31'` | `DATE '2026-01-31'` ou `'31.01.2026'` |
+| `ISNULL(x,0)` | `COALESCE(x, 0)` |
+| `a + b` (texto) | `a \|\| b` |
+| `CONVERT(...)` | `CAST(x AS VARCHAR(50))`, `CAST(x AS NUMERIC(18,4))`, `CAST(x AS DATE)` |
+| `YEAR(d)` | `EXTRACT(YEAR FROM d)` |
+| `LEN(s)` | `CHAR_LENGTH(s)` |
+| Procedure | `SELECT * FROM S_NOME_PROC(param1, param2)` (procedure selecionável) |
 
-- O token vai por `-K -` (stdin) para não aparecer na lista de processos.
-- **Sempre mande o corpo por arquivo** (`--data-binary @arquivo`). Query grande (centenas de colunas) passada
-  como argumento de linha de comando estoura o limite do Windows e chega truncada → `INVALID_JSON`.
-- Gere o JSON com Python/`json.dumps` (nunca montando string na mão): SQL tem aspas, quebras de linha e acentos.
+### 5.2 Regras de ouro
 
-## 3. Descobrir IDs
+- **Dê nome a toda coluna calculada** (`... AS VALOR_TOTAL`). O nome vira coluna da tabela, em minúsculas.
+- **Liste as colunas** em vez de `SELECT a.*, b.*`. Nomes repetidos são aceitos (o 2º vira `NOME_2`, o 3º `NOME_3`),
+  mas isso confunde quem lê.
+- **Números:** inteiros chegam `bigint`; `NUMERIC/DECIMAL` chegam exatos. **`DOUBLE PRECISION`/`FLOAT` chegam como
+  texto** (o Catworld não arredonda sem pedirem). Vai ter conta com a coluna? `CAST(X AS NUMERIC(18,4)) AS X`.
+- **Datas** chegam como data/hora. **BLOB de texto** chega como texto; **BLOB binário** chega nulo.
+- Procedures do ERP que gravam durante o SELECT (contadores) funcionam: a gravação é desfeita no fim.
+- Funções externas: funcionam a `ib_udf` (ex.: `FRAC`) e as da `rfunc` que o Catworld recria (`INCDATE`, `ROUND`,
+  `ROUND2`, `LASTDAY`, `DTPAGAMENTO`, `PARSE`, `LONGPARSE`, `STRCOUNT`). Qualquer outra dá
+  *"Function X is not defined, module name or entrypoint could not be found"* → reescreva com funções nativas.
+- **Não filtre por "hoje" sem querer:** `WHERE data >= CURRENT_DATE - 30` muda a cada carga. Se a ideia é histórico
+  completo, não filtre.
+- Sem `ORDER BY` desnecessário: a ordem não é preservada na tabela.
+- Evite tabelas de usuários/senhas do ERP (colunas como `SENHA`, `TOKEN`): todo mundo do projeto passa a ver.
 
-```
-GET /api/v1/projects                      → id, name, slug do projeto
-GET /api/v1/projects/:id                  → datasets do projeto (id, name)
-GET /api/v1/datasets/:id                  → schemaName, tables[] (name, rowCount, lastDataAt, columns, source)
-GET /api/v1/datasets/:id/sources          → fontes (id, name, mode, lastStatus, lastRowCount, lastError, connection)
-GET /api/v1/connections                   → (ADMIN) id/nome/provider das conexões
-```
+---
 
-`tables[].source == null` → a tabela é de upload (ou derivada), não de fonte.
+## Capítulo 6 — Testar a query (precisa de ADMIN)
 
-## 4. Ler dados — `POST /api/v1/queries`
+**Tela:** em **Adicionar fonte de dados** ou **Editar fonte**, cole a query no campo **Consulta SQL** e clique
+**Testar consulta**. Aparecem as colunas ou o erro do Firebird.
 
-```json
-{ "projectId": "<uuid>", "sql": "select ... from d_x_y.tabela where ...", "limit": 10000, "timeout": 60 }
-```
-
-- O SQL roda no **storage do Catworld**, não na origem. Sempre qualifique `schema.tabela`.
-- É um **subconjunto de T-SQL** traduzido (ver `docs/sql-contract.md`). Recusado: `count(*) filter (where ...)`,
-  e outras construções só-Postgres → erro `UNSUPPORTED_CONSTRUCT`. Use `sum(case when ... then 1 else 0 end)`.
-- Colunas vêm em minúsculas (`sqlName`). Colunas `cw_synced_at`/`cw_deleted_at` são do Catworld.
-- Comparar texto com número dá `operator does not exist: text = integer` — compare como texto
-  (`id_parcela = '112446'`) ou use `between 'x' and 'x'`.
-
-## 5. Criar uma fonte por query
-
-### 5.1 Antes: valide a query (ADMIN, navegador)
-
+**API (sessão ADMIN no navegador):**
 ```js
 await fetch(`/api/v1/connections/${connId}/columns?sql=${encodeURIComponent(sql)}`).then(r => r.json())
-// data: [{ originalName, sqlName, sqlType, nullable }]  ou  error.message com o erro do banco
+// data: [{ originalName, sqlName, sqlType, nullable }]   ou   error.message = erro do Firebird
 ```
 
-Isso só descreve as colunas (não lê linhas). No Firebird a 1ª chamada pode levar ~20 s (reabre o banco).
+- Só descreve as colunas, não lê linhas. A 1ª chamada pode levar ~20 s (reabre a cópia do banco).
+- Explorar o banco: `GET /api/v1/connections/:id/tables` e `GET /api/v1/connections/:id/columns?schema=public&table=NOME`.
 
-### 5.2 Criar
+✔ **Confira:** a lista de colunas (nome **e** tipo) é exatamente a que você quer. Comparando com a foto: mesmas
+colunas, mesma ordem, mesmos tipos? Se mudou algo, você está no caso "colunas mudaram" (Capítulo 8.2).
+
+**Ver linhas de verdade antes de publicar:** crie uma fonte de rascunho com prefixo `zz_` (Capítulo 7), confira
+(Capítulo 11) e **remova o rascunho** (Capítulo 10). Nunca deixe `zz_` esquecida.
+
+---
+
+## Capítulo 7 — Criar uma fonte nova
+
+### 7.1 Antes
+
+- [ ] Query testada (Capítulo 6).
+- [ ] Nome da tabela decidido: minúsculas, sem espaço/acento (ex.: `previsao_receber`).
+- [ ] Já existe tabela com esse nome no dataset? É **upload** → a fonte vai assumir a tabela (ver 7.4). É **fonte** →
+  não crie; edite a existente (Capítulo 8).
+- [ ] Se a tabela vinha de **upload automático** (um script envia arquivo), a pessoa desligou esse envio. Senão o
+  upload sobrescreve a fonte. `GET /api/v1/uploads` → `createdBy` mostra quem envia.
+
+### 7.2 Pela tela
+
+1. Dataset → aba **Fontes** → **Adicionar fonte de dados**.
+2. **Conexão:** a do FTP do cliente.
+3. **Usar consulta** → cole em **Consulta SQL** → **Testar consulta**.
+4. **Nome da tabela no Catworld**.
+5. Uso: **Copiar para o Catworld**. Agendamento: vazio (atualiza quando chega backup novo).
+6. Sincronização: **Substituir tudo a cada carga** (o normal).
+7. Avance com **Continuar** até **Adicionar fonte**.
+
+### 7.3 Pela API
 
 `POST /api/v1/datasets/:datasetId/sources`
+```json
+{ "connectionId": "<uuid da conexão firebird-ftp>", "name": "nome_da_tabela", "mode": "extract",
+  "sourceKind": "query", "sourceSql": "SELECT ...", "refreshCron": null, "keyColumn": null, "keysSql": null }
+```
+Use `--max-time 400`: a criação reabre o banco e pode levar 1–2 min.
+
+### 7.4 O que acontece
+
+- A criação valida a query e **já enfileira a 1ª carga**.
+- Tabela de upload com o mesmo nome: a fonte **assume** a tabela sem apagar antes (quem lê não fica sem tabela).
+- Fonte com o mesmo nome já existe: `409 SOURCE_ALREADY_EXISTS`.
+
+### 7.5 ✔ Confira (até bater)
+
+1. `GET /api/v1/dataset-sources/:id` a cada ~30 s → `lastStatus`: `queued` → `running` → `completed` ou `failed`.
+2. `failed` → leia `lastError` e vá ao Capítulo 13.
+3. `completed` → compare `lastRowCount` com o esperado e as colunas com a query (`GET /datasets/:id`).
+4. Aviso `INTEGRITY_SUSPECT: DROP_GT_PCT` = bem menos linhas que antes: **pare e investigue** (Receita 16.5).
+5. Rode os totais de controle (Capítulo 11) e compare com a foto.
+
+---
+
+## Capítulo 8 — Editar uma fonte
+
+Primeiro: **guarde o `sourceSql` atual num arquivo** (é a volta). Depois teste a query nova (Capítulo 6) e
+compare as colunas com a foto. Há dois caminhos:
+
+### 8.1 As colunas são as mesmas (só mudou filtro, cálculo, join)
+
+- **Tela:** linha da fonte → **Editar fonte** → **Consulta SQL** → **Testar consulta** → salvar → **Atualizar**.
+- **API:** `PATCH /api/v1/dataset-sources/:id` `{ "sourceSql": "..." }` e depois
+  `POST /api/v1/dataset-sources/:id/refresh` `{}`.
+
+### 8.2 As colunas mudaram (entrou/saiu coluna, mudou nome ou tipo)
+
+Sem preparo, a carga falha com *"A estrutura da origem mudou ... cadastre a consulta de reconciliação e rode uma
+reconciliação"* (`SOURCE_SCHEMA_CHANGED`).
+
+1. **Avise a pessoa** quais colunas mudam e quem pode quebrar. Espere o "sim".
+2. **Tela:** **Editar fonte** → **Consulta SQL** e **Consulta de reconciliação (sem filtro de data)** com o **mesmo**
+   SQL → salvar.
+   **API:** `PATCH { "sourceSql": "X", "sourceSqlReconciliation": "X" }`.
+3. Rode a reconciliação: `POST /api/v1/dataset-sources/:id/refresh` `{ "reconciliation": true }`.
+4. Nas próximas edições, mantenha `sourceSql` e `sourceSqlReconciliation` **iguais**.
+
+✔ **Confira** igual ao 7.5. **Deu errado?** Volte o SQL guardado (mesmo procedimento) e atualize.
+
+### 8.3 Outros ajustes
+
+| Quero | Tela | API |
+|---|---|---|
+| Renomear a tabela (**quebra quem lê**) | Nome no Catworld | `PATCH { "name": "..." }` |
+| Agendar (cron em **UTC**) | Agendamento (cron UTC) | `PATCH { "refreshCron": "0 9 * * *" }` (= 6h de Brasília) |
+| Voltar a "quando chega backup" | apagar o agendamento | `PATCH { "refreshCron": null }` |
+
+---
+
+## Capítulo 9 — Recarregar, pausar, cancelar
+
+| Quero | Tela | API |
+|---|---|---|
+| Recarregar agora | **Atualizar** | `POST /dataset-sources/:id/refresh` `{}` |
+| Repetir uma que falhou | **Tentar novamente** | idem |
+| Cancelar carga em andamento | — | `POST /dataset-sources/:id/refresh?action=cancel` |
+| Aceitar queda grande legítima | — | `POST .../refresh` `{ "acceptDrop": true }` (fica auditado; só com "sim" da pessoa) |
+| Pausar / retomar | **Sync ativo / Sync pausado** | `PATCH { "active": false }` / `{ "active": true }` |
+
+- "Atualizar" usa o **último backup que chegou no FTP**. Se o cliente não mandou backup novo, o dado não muda.
+- Chegou backup novo → **todas** as fontes daquela conexão recarregam sozinhas (a conexão olha o FTP a cada
+  60 min por padrão).
+
+---
+
+## Capítulo 10 — Remover (protocolo)
+
+Remover fonte (`DELETE /api/v1/dataset-sources/:id` ou **Remover fonte**) **apaga a tabela junto**. Sem volta.
+
+1. Liste para a pessoa: nome da fonte, tabela, linhas, quem consome.
+2. Guarde o `sourceSql` num arquivo (permite recriar a fonte, não os dados antigos).
+3. Espere um **"sim, pode remover X"** explícito para cada item.
+4. Remova uma por vez e confira em `GET /datasets/:id` que só aquela saiu.
+
+Exceção sem protocolo pesado: rascunhos `zz_` que você mesmo criou nesta sessão — remova e avise.
+
+---
+
+## Capítulo 11 — Conferir os dados (`POST /api/v1/queries`)
 
 ```json
-{ "connectionId": "<uuid>", "name": "nome_da_tabela", "mode": "extract", "sourceKind": "query",
-  "sourceSql": "SELECT ...", "refreshCron": null, "keyColumn": null, "keysSql": null }
+{ "projectId": "<uuid>", "sql": "select count(*) as n from d_x_y.tabela", "limit": 10000, "timeout": 60 }
 ```
 
-- Fonte por tabela: `"sourceKind": "table", "sourceSchema": "dbo", "sourceTables": ["T1","T2"]` (cria uma fonte
-  por tabela; `name` é dispensado).
-- `refreshCron` é cron em **UTC** (`"0 7-19/2 * * *"`). `null` = manual; em Firebird via FTP, `null` = atualiza
-  quando chega backup novo (é o normal lá).
-- A criação já valida a query e **enfileira a 1ª carga**. Acompanhe por `GET /dataset-sources/:id`
-  (`lastStatus`: `queued` → `running` → `completed`/`failed`; `lastError`; `lastRowCount`).
-- Se já existe tabela de **upload** com esse nome no dataset, a fonte assume a tabela. Se já existe **fonte** para
-  ela → `409 SOURCE_ALREADY_EXISTS`.
+- **Atenção ao dialeto:** aqui o SQL roda **no Catworld**, não no Firebird. É um subconjunto de T-SQL:
+  `TOP` (não `FIRST`), sempre `schema.tabela`, colunas em **minúsculas**.
+- `count(*) filter (where ...)` é recusado (`UNSUPPORTED_CONSTRUCT`) → `sum(case when ... then 1 else 0 end)`.
+- `text = integer` dá erro → compare como texto (`id = '112446'`).
+- Tipo real de uma coluna: `select pg_typeof(col)::text as t from schema.tabela` com `"limit": 1`.
+- Colunas `cw_synced_at` / `cw_deleted_at` são internas do Catworld.
 
-### 5.3 Conferir a carga
+Conferências que pegam quase tudo:
+```sql
+select count(*) as linhas from s.t
+select count(*) - count(col) as nulos_col from s.t                    -- coluna que virou nula?
+select <mes>, count(*), sum(valor) from s.t group by <mes> order by 1 -- buraco em algum mês?
+```
 
-Compare `lastRowCount` com a contagem esperada e as colunas (`GET /datasets/:id` → `tables[].columns`).
-Queda grande de linhas vira `completed` com aviso `INTEGRITY_SUSPECT: DROP_GT_PCT` (tabela marcada "possivelmente
-incompleta") — investigue antes de confiar: muitas vezes é a **query errada** (ex.: duas queries parecidas, uma
-traz 1.016 equipamentos e a outra 542 ativos).
+---
 
-## 6. Editar, recarregar, remover
+## Capítulo 12 — A conexão Firebird (só ADMIN)
 
-| Quero... | Como |
+Normalmente ela já existe; **não crie outra** para o mesmo FTP. Tela: **Configurações → Conexões externas**.
+
+| Campo | O que é |
 |---|---|
-| Mudar o SQL | `PATCH /dataset-sources/:id` `{ "sourceSql": "..." }` e depois `POST /dataset-sources/:id/refresh` `{}` |
-| SQL novo muda as **colunas** | Toda fonte por query recusa recarregar com estrutura nova (`SOURCE_SCHEMA_CHANGED`, "consulta com janela"). Faça: `PATCH { "sourceSqlReconciliation": "<mesmo SQL>" }` + `POST .../refresh { "reconciliation": true }`. Mantenha `sourceSql` e `sourceSqlReconciliation` iguais nas próximas edições |
-| Recarregar agora | `POST /dataset-sources/:id/refresh` `{}` (cancelar: `?action=cancel`) |
-| Aceitar uma queda grande de linhas legítima | `POST .../refresh { "acceptDrop": true }` (auditado) |
-| Agendar | `PATCH { "refreshCron": "0 6 * * *" }` |
-| Pausar | `PATCH { "active": false }` |
-| Renomear | `PATCH { "name": "..." }` |
-| Remover a fonte | `DELETE /dataset-sources/:id` — **extract: apaga a tabela física junto**; live: só tira do catálogo |
-| Apagar uma tabela de upload | (ADMIN) `DELETE /tables/:id` com corpo `{ "confirmName": "<nome exato>" }` |
-| "Mover" tabela para outro dataset | Não existe mover: crie a fonte igual no dataset novo, confira linhas/totais, depois remova a antiga. Avise quem consome o schema antigo (Power BI, painéis) |
+| Tipo | **Firebird via FTP (backup .fdb)** |
+| Host do FTP / porta (21) / usuário / **senha** | Do FTP do cliente. **A senha quem digita é a pessoa.** |
+| Caminho remoto | Pasta no FTP onde chega o ZIP (ex.: `/PLV`) |
+| Padrão do arquivo | Nome do ZIP; use o **nome exato** se a pasta tiver backups antigos (senão pode pegar o errado) |
+| Arquivo dentro do ZIP / charset | Opcionais (charset vazio = UTF8) |
+| Verifica a cada | Minutos entre olhadas no FTP (padrão 60) |
 
-Antes de apagar qualquer coisa: confira quem lê aquela tabela (grep no repositório do painel do cliente, ex.:
-`dash_tmk`, e em outros repositórios do cliente) e mostre a lista para a pessoa confirmar.
+Botão **Testar conexão** confirma acesso ao FTP. Editar a conexão afeta **todas** as fontes dela: avise antes.
+Histórico de verificações: `GET /api/v1/connections/:id/health`.
 
-## 7. Tipos de conexão — o que muda
+---
 
-### Postgres / SQL Server
-- Conexão direta (opcionalmente via túnel SSH). Teste em Configurações → Conexões.
-- **SQL Server com usuário restrito**: tabela sem `GRANT SELECT` dá *"The SELECT permission was denied on the
-  object ..."* e, na criação, *"Fonte nao retornou colunas"* (o SQL Server esconde até as colunas). Para testar
-  acesso de várias tabelas de uma vez: `POST /dataset-sources/:idDeUmaFonteLive/query` com
-  `{ "sql": "SELECT TOP 1 * FROM dbo.TABELA", "limit": 1 }` (só funciona em fonte live).
+## Capítulo 13 — Erros e o que fazer
 
-### Firebird via FTP (`firebird-ftp`) — ver `docs/firebird-ftp-provider.md`
-- O cliente deposita no FTP um ZIP com uma **cópia do .fdb** (ex.: `/PLV/*.zip` no TMK, `/Esfera/ESFERA.PLV.zip`).
-  O Catworld baixa, descompacta e abre num **Firebird 5 nosso** (cópia efêmera; nunca o banco do cliente).
-- Conexão: host/porta/usuário/senha do FTP, caminho remoto, padrão do arquivo (use o nome exato se houver
-  backups antigos na pasta), charset (vazio = UTF8). A senha do FTP quem digita é a pessoa.
-- A conexão verifica o FTP a cada N min; arquivo novo → **todas as fontes daquela conexão recarregam sozinhas**.
-- Dialeto **Firebird** (não T-SQL): `FIRST n`, `SKIP`, `CAST(... AS DATE)`, datas `'01.01.2026'`,
-  procedures selecionáveis (`SELECT * FROM S_PROC(params)`).
-- Comportamentos do adapter (`src/server/connections/firebird.ts`), todos já tratados:
-  - **Colunas de mesmo nome** (`SELECT a.*, b.*`): aceitas; a 2ª ocorrência vira `NOME_2`, a 3ª `NOME_3`.
-    (O antigo export em CSV usava `NOME1` — se um painel lia essas colunas, ajuste o painel.)
-  - **Tipos**: inteiros viram `BIGINT`, `NUMERIC/DECIMAL` viram `DECIMAL(p,s)` exato, datas `DATE`/`DATETIME2`/`TIME`,
-    e o resto vira texto. **`DOUBLE PRECISION`/`FLOAT` viram texto** (regra do projeto: nunca arredondar sem
-    pedir; ver `docs/source-type-mapping.md`). Se um consumidor faz conta no SQL com essa coluna (`COALESCE(x, 0)`,
-    `x - y`), faça `CAST(X AS NUMERIC(18,4)) AS X` na query da fonte. Na conferência, compare com
-    `SELECT pg_typeof(col)::text ...` via `/queries`: o tipo físico é o que vale.
-  - **BLOB de texto** vem como texto (`blobAsText`). Query com BLOB é lida de uma vez, não em streaming
-    (o driver trava/dá *"Invalid BLOB ID"* em streaming). **BLOB binário vira nulo** (aviso no log).
-  - Leitura com BLOB roda em transação **leitura-escrita desfeita no fim**: procedures do ERP gravam durante o
-    SELECT (contador `S_GER_RETCONTADOR` do Siecon).
-  - UDF legada **`ib_udf`** (ex.: `FRAC`) está instalada na imagem (Dockerfile, `UdfAccess = Restrict UDF`).
-    Outras bibliotecas externas (ex.: `rfunc`, `LONGPARSE`) **não** — se uma query falhar com
-    *"Function X is not defined, module name or entrypoint could not be found"*, descubra o módulo com uma fonte
-    temporária sobre `SELECT RDB$FUNCTION_NAME, RDB$MODULE_NAME, RDB$ENTRYPOINT FROM RDB$FUNCTIONS WHERE
-    RDB$MODULE_NAME IS NOT NULL` e trate na imagem.
-- Achar dados no ERP: `GET /connections/:id/tables` (ADMIN) lista as tabelas; `GET /connections/:id/columns?
-  schema=public&table=X` mostra as colunas. Para ler linhas de verdade da origem é preciso criar uma fonte
-  (temporária, prefixo `zz_`) e consultar pelo storage — e removê-la depois.
+| Mensagem / sintoma | Causa provável | Saída |
+|---|---|---|
+| `401 INVALID_TOKEN` | Token vencido, revogado ou errado | Novo token (2.3) |
+| `401 UNAUTHENTICATED` | Sessão do navegador expirou | Pessoa faz login de novo (2.1) |
+| `403 FORBIDDEN` em `/connections/...` | Rota só de ADMIN | Tela com ADMIN logado |
+| `403 FORBIDDEN` em fonte/dataset | Token/usuário sem escrita no projeto | Token com escopo/permissão certos |
+| `INVALID_JSON` | Corpo montado na mão ou cortado | Gerar com `json.dumps` e mandar por arquivo |
+| `VALIDATION_ERROR` | Campo faltando/errado (veja `details.issues`) | Corrigir o campo indicado |
+| `409 SOURCE_ALREADY_EXISTS` | Já há fonte com esse nome | Editar a existente |
+| `SOURCE_SCHEMA_CHANGED` / "A estrutura da origem mudou" | Colunas/tipos mudaram | Capítulo 8.2 |
+| "Column unknown" / "Token unknown" / "Dynamic SQL Error" | SQL inválido no Firebird (muitas vezes T-SQL) | Tabela 5.1, testar de novo |
+| "Function X is not defined, module name or entrypoint..." | Função externa não instalada | Reescrever com funções nativas |
+| `INTEGRITY_SUSPECT: DROP_GT_PCT` | Muito menos linhas que antes | Receita 16.5 |
+| Coluna numérica veio texto | Era `DOUBLE PRECISION`/`FLOAT` | `CAST(X AS NUMERIC(18,4)) AS X` + 8.2 |
+| Dado não mudou após "Atualizar" | Não chegou backup novo no FTP | Normal; confirmar com o cliente |
+| Parada em `queued` muito tempo | Fila ocupada ou banco reabrindo | Esperar alguns minutos; depois `?action=cancel` e Atualizar |
+| `429` | Servidor ocupado | Esperar `Retry-After`, repetir, menos paralelo |
+| `UNSUPPORTED_CONSTRUCT` em `/queries` | SQL de conferência com construção não aceita | Capítulo 11 |
 
-## 8. Ferramentas e armadilhas (aprendidas na prática)
+Erro que não está aqui: copie `error.code` + `error.message` exatos para a pessoa. Não invente causa.
 
-- **Navegador**: chamadas longas (`await` de minutos) travam a aba do Claude in Chrome (timeout de 45 s do CDP).
-  Padrão seguro: dispare em background e consulte depois:
+---
+
+## Capítulo 14 — Navegador: cuidados práticos
+
+- Chamada longa (minutos) trava a aba do Claude in Chrome. Dispare em segundo plano e consulte depois:
   ```js
-  window.__job = {stage:'start'}; (async () => { /* ... */ window.__job = {stage:'done', res}; })(); 'ok'
+  window.__job = {stage:'start'}; (async () => { const r = await fetch(...).then(x => x.json()); window.__job = {stage:'done', r}; })(); 'ok'
   // depois: JSON.stringify(window.__job)
   ```
-  As abas do grupo podem trocar de id; chame `tabs_context_mcp` de novo se der "tab not in group".
-- **Passar SQL grande para o navegador**: comprima (gzip+base64) e descomprima com `DecompressionStream`.
-- **Navegador → disco local**: `fetch('http://127.0.0.1:...')` a partir do site é bloqueado (acesso à rede local
-  do Chrome). Para exportar dados, use a API com token no terminal.
-- **Timeouts**: criar fonte Firebird pode levar 1–2 min (reabre o banco). Use `--max-time 400` no curl.
-- **Deploy**: push na `master` → Coolify faz build e deploy (~5 min). Acompanhe em app.77indicadores.com.br
-  (CATWORLD → Deployment Logs). Confirme em produção depois (ex.: sondar uma query) antes de seguir.
-- **Mudança em `firebird.ts`**: teste contra um Firebird 5 **real** antes do push. Driver simulado não pega
-  travamento de protocolo (uma versão com `db.newStatement` + `release()` passou nos testes e travou produção).
-  ```bash
-  docker run -d --name cw-fb5-test -p 127.0.0.1:3055:3050 -e FIREBIRD_ROOT_PASSWORD=cwtest \
-    -e FIREBIRD_DATABASE=test.fdb firebirdsql/firebird:5
-  MSYS_NO_PATHCONV=1 CW_TEST_FIREBIRD_HOST=127.0.0.1 CW_TEST_FIREBIRD_PORT=3055 \
-    CW_TEST_FIREBIRD_DATABASE=/var/lib/firebird/data/test.fdb CW_TEST_FIREBIRD_PASSWORD=cwtest \
-    npx vitest run src/server/connections/firebird.test.ts
-  ```
-  Para testar algo da imagem (UDF, libs do sistema), monte uma imagem com a mesma base do Dockerfile
-  (`node:22-bookworm-slim`) — a imagem `firebirdsql/firebird` é Debian 13 e não tem as mesmas libs.
-- **Depois de `npm ci`**: rode `npx prisma generate`, senão o `tsc` acusa "untyped function calls".
-- **Tabela ao vivo**: não tem "data de atualização"; a UI mostra só "Ao vivo".
+- SQL grande demais para colar: comprima (gzip + base64) e descomprima com `DecompressionStream`.
+- "tab not in group": liste as abas de novo (o id muda).
+- Não clique em **Remover**, **Excluir** ou **Remover conexão** sem o protocolo do Capítulo 10.
 
-## 9. Receita completa (exemplo real: queries do Siecon no dataset FTP do TMK)
+---
 
-1. Levantar o que o painel do cliente usa: no repositório do painel, procurar os nomes de tabela que os scripts de
-   sync baixam (ex.: `dash_tmk/services/tmk-sync/*.py`, `archive/gerador-html/atualizar.py`).
-2. Ligar cada tabela à query certa: sondar as colunas de cada `.sql` (§5.1) e comparar com as colunas da tabela
-   atual (`GET /datasets/:id`). Empate de colunas → decidir pelo número de linhas ou pelos filtros do SQL.
-3. Garantir que nada vai sobrescrever: se as tabelas vinham de upload automático, **desligar o job** antes
-   (`GET /uploads` → `createdBy` mostra o token que envia).
-4. Criar as fontes com o mesmo nome das tabelas (§5.2), uma por vez, corpo por arquivo.
-5. Acompanhar até `completed` e comparar linhas/colunas com o snapshot anterior. Corrigir as que falharem
-   (§7 lista os erros conhecidos do Firebird).
-6. Apagar as tabelas que ninguém usa (ADMIN, `confirmName`), depois de mostrar a lista e ter confirmação.
-7. Avisar o que mudou de nome de coluna e o que ficou de fora.
+## Capítulo 15 — O que NUNCA fazer
 
-## 10. Regras de segurança
+- Digitar senha/token, ou pedir que colem no chat.
+- Salvar query sem testar.
+- Criar segunda conexão para o mesmo FTP.
+- Criar fonte com nome de tabela que outra **fonte** já usa.
+- Mudar nome de tabela/coluna sem avisar.
+- Remover fonte/tabela sem "sim" explícito.
+- Usar `acceptDrop` sem entender por que as linhas caíram.
+- Deixar rascunho `zz_` para trás.
+- Declarar sucesso só porque deu `completed`.
 
-- Senha de banco/FTP e token: a **pessoa** digita/cola (formulário ou arquivo `.env.*.local`, ignorado pelo git).
-- Nada de credencial em código, commit, URL ou log.
-- Apagar tabela ou fonte extract é **definitivo** (a tabela física vai junto): mostre a lista e confirme antes.
-- Push na `master` vai para produção: confirme com a pessoa antes de cada push.
-- Tabelas de usuário/login do ERP (ex.: `D6_USUARIOS` com `D6_SENHA`/`D6_TOKEN`) expõem dados sensíveis a quem
-  acessa o projeto — avise.
+---
+
+## Capítulo 16 — Receitas
+
+### 16.1 Query nova
+Capítulos 4 → 5 → 6 → 7 → 11 → relatório (17).
+
+### 16.2 Mudar uma query existente
+Foto (4.2) → guardar `sourceSql` → escrever (5) → testar (6) → colunas iguais? 8.1 : 8.2 → conferir (11) → relatório.
+
+### 16.3 Trocar uma tabela de upload por fonte Firebird
+1. Foto da tabela de upload.
+2. Descobrir a query que reproduz o arquivo (comparar colunas, Capítulo 6).
+3. A pessoa **desliga o envio automático** do arquivo.
+4. Criar a fonte com o **mesmo nome** da tabela (ela assume a tabela).
+5. Conferir linhas/colunas/totais contra a foto. Diferença de nome de coluna → avisar.
+
+### 16.4 "Mover" para outro dataset
+Não existe mover. Crie a fonte igual no dataset novo → confira → avise quem consome (o schema muda) → só então
+remova a antiga (Capítulo 10).
+
+### 16.5 Investigar queda de linhas (`DROP_GT_PCT`)
+1. A query mudou? Compare com o `sourceSql` guardado.
+2. O backup novo é menor? (cliente mandou cópia parcial/antiga — pergunte.)
+3. Filtro por data relativa (`CURRENT_DATE`)? Ele muda sozinho.
+4. Conte por mês/obra/empresa (Capítulo 11) e mostre onde sumiu.
+5. Só com explicação e "sim" da pessoa: `{ "acceptDrop": true }`.
+
+---
+
+## Capítulo 17 — Relatório final para a pessoa
+
+Sempre termine com:
+
+```
+O que mudou:   fonte <nome> (<dataset>) — criada | SQL alterado | removida
+Antes → depois: <linhas antes> → <linhas depois>; colunas: <iguais | +x, -y, renomeada z>
+Conferência:   <totais de controle batem? quais>
+Pendências:    <ex.: avisar o painel X da coluna renomeada; desligar upload Y; rascunhos removidos>
+Não verificado: <o que você não conseguiu conferir>
+```
